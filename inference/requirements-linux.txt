@@ -3,5 +3,5 @@
 llama-cpp-python>=0.3.4
 redis>=5.0.0
 sentence-transformers>=3.0.0
-edge-tts>=6.1.9
+edge-tts>=7.3.1
 faster-whisper>=1.0.0
