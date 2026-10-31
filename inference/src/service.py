@@ -488,7 +488,7 @@ class LangLearnService:
     def explain_word_stream(
         self,
         word: str,
-        max_tokens: int = 256,
+        max_tokens: int = 600,
         temperature: float = 0.0,
         backend: str = "auto",
     ) -> Generator[str, None, None]:
@@ -540,7 +540,7 @@ class LangLearnService:
     def explain_word(
         self,
         word: str,
-        max_tokens: int = 256,
+        max_tokens: int = 600,
         temperature: float = 0.0,
         backend: str = "auto",
     ) -> dict:
@@ -645,6 +645,29 @@ class LangLearnService:
                 parsed_data.setdefault("example_sentence_german", "")
                 parsed_data.setdefault("example_sentence_english", "")
                 parsed_data.setdefault("synonyms", [])
+
+                # Normalize 5 distinct examples
+                if "examples" in parsed_data and isinstance(parsed_data["examples"], list):
+                    normalized_examples = []
+                    for ex in parsed_data["examples"]:
+                        if isinstance(ex, dict):
+                            g = ex.get("german") or ex.get("example_sentence_german") or ex.get("example_german") or ""
+                            e = ex.get("english") or ex.get("example_sentence_english") or ex.get("example_english") or ""
+                            if g or e:
+                                normalized_examples.append({"german": g, "english": e})
+                        elif isinstance(ex, str) and ex.strip():
+                            normalized_examples.append({"german": ex.strip(), "english": ""})
+                    parsed_data["examples"] = normalized_examples
+                    if normalized_examples:
+                        parsed_data.setdefault("example_sentence_german", normalized_examples[0]["german"])
+                        parsed_data.setdefault("example_sentence_english", normalized_examples[0]["english"])
+                elif parsed_data.get("example_sentence_german"):
+                    parsed_data["examples"] = [{
+                        "german": parsed_data["example_sentence_german"],
+                        "english": parsed_data.get("example_sentence_english", "")
+                    }]
+                else:
+                    parsed_data["examples"] = []
 
             parsed_data["latency_s"] = round(latency, 2)
             parsed_data["response"] = text

@@ -71,7 +71,7 @@ MODEL_PATH: str = os.getenv("LANG_LEARN_MODEL_PATH", _default_model_path())
 MAX_TOKENS: int = int(os.getenv("LANG_LEARN_MAX_TOKENS", "700"))
 TEMPERATURE: float = float(os.getenv("LANG_LEARN_TEMPERATURE", "0.5"))
 
-PROMPTS_DIR: Path = Path(__file__).resolve().parent.parent / "prompts"
+PROMPTS_DIR: Path = Path(os.getenv("PROMPTS_DIR", str(Path(__file__).resolve().parent.parent / "prompts")))
 
 # Backend selection:
 #   "mlx"      — Apple Silicon (Mac), uses mlx + mlx-vlm
