@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 # pyrefly: ignore [missing-import]
 import numpy as np
@@ -15,6 +16,17 @@ except ImportError:
 from .config import EMBEDDING_MODEL_PATH, REDIS_HOST, REDIS_PORT
 
 logger = logging.getLogger("lang_learn.cache")
+
+
+def _escape_tag(value: str) -> str:
+    """Escape special punctuation in RediSearch TAG filter values (e.g. hyphens in 'school-berlin')."""
+    return (
+        value.replace("\\", "\\\\")
+        .replace("-", "\\-")
+        .replace(" ", "\\ ")
+        .replace(":", "\\:")
+        .replace(".", "\\.")
+    )
 
 
 class SemanticCache:
@@ -70,6 +82,8 @@ class SemanticCache:
                 "ON", "HASH",
                 "PREFIX", "1", "dialog:",
                 "SCHEMA",
+                "tenant", "TAG",
+                "shareable", "TAG",
                 "language", "TAG",
                 "level", "TAG",
                 "scenario", "TEXT",
@@ -84,8 +98,15 @@ class SemanticCache:
             self.redis_client.execute_command(*cmd)
             logger.info("Redis vector search index 'lang_learn_idx' created.")
 
-    def lookup(self, scenario: str, language: str, level: str) -> tuple[bool, str | None, float]:
-        """Perform semantic lookup in Redis.
+    def lookup(
+        self,
+        scenario: str,
+        language: str,
+        level: str,
+        tenant: str | None = None,
+        allow_shared: bool = True,
+    ) -> tuple[bool, str | None, float]:
+        """Perform tenant-aware semantic lookup in Redis.
 
         Returns:
             (is_hit, response_text, similarity)
@@ -98,13 +119,21 @@ class SemanticCache:
             query_text = f"query: {scenario} | language: {language} | level: {level}"
             query_vector = self.model.encode(query_text).astype(np.float32).tobytes()
 
-            # Escape tags (spaces -> "\ ")
-            esc_lang = language.replace(" ", "\\ ")
-            esc_level = level.replace(" ", "\\ ")
+            effective_tenant = tenant or os.getenv("TENANT_ID", "lang-learn")
+            esc_tenant = _escape_tag(effective_tenant)
+            esc_lang = _escape_tag(language)
+            esc_level = _escape_tag(level)
 
-            # Build KNN search query
-            # We filter by language and level tags, then find 1 nearest neighbor
-            query_str = f"(@language:{{{esc_lang}}} @level:{{{esc_level}}})=>[KNN 1 @embedding $query_vector AS vector_score]"
+            # Match entries belonging to this tenant OR entries marked shareable
+            if allow_shared:
+                tenant_filter = f"(@tenant:{{{esc_tenant}}} | @shareable:{{true}})"
+            else:
+                tenant_filter = f"@tenant:{{{esc_tenant}}}"
+
+            query_str = (
+                f"({tenant_filter} @language:{{{esc_lang}}} @level:{{{esc_level}}})"
+                f"=>[KNN 1 @embedding $query_vector AS vector_score]"
+            )
 
             cmd = [
                 "FT.SEARCH", "lang_learn_idx",
@@ -173,8 +202,17 @@ class SemanticCache:
             logger.error("Error during cache lookup: %s", e)
             return False, None, 0.0
 
-    def store(self, response: str, scenario: str, language: str, level: str, cefr_score: float) -> bool:
-        """Store generated response in the semantic cache."""
+    def store(
+        self,
+        response: str,
+        scenario: str,
+        language: str,
+        level: str,
+        cefr_score: float,
+        tenant: str | None = None,
+        shareable: bool = True,
+    ) -> bool:
+        """Store generated response in the semantic cache with tenant metadata."""
         if not self.enabled or self.model is None or self.redis_client is None:
             return False
 
@@ -185,8 +223,11 @@ class SemanticCache:
 
             doc_id = str(uuid.uuid4())
             key = f"dialog:{doc_id}"
+            effective_tenant = tenant or os.getenv("TENANT_ID", "lang-learn")
 
             self.redis_client.hset(key, mapping={
+                "tenant": effective_tenant,
+                "shareable": "true" if shareable else "false",
                 "language": language,
                 "level": level,
                 "scenario": scenario,
@@ -195,18 +236,47 @@ class SemanticCache:
                 "cefr_score": str(cefr_score),
                 "hit_count": "0"
             })
-            logger.info("Cached response stored successfully under key: %s", key)
+            logger.info(
+                "Cached response stored successfully under key: %s (tenant=%s, shareable=%s)",
+                key,
+                effective_tenant,
+                shareable,
+            )
             return True
         except Exception as e:
             logger.error("Error storing response in cache: %s", e)
             return False
 
-    def clear(self) -> bool:
-        """Clear all dialogue entries under the prefix 'dialog:'."""
+    def clear(self, tenant: str | None = None) -> bool:
+        """Clear dialogue entries under 'dialog:' (optionally scoped to a single tenant)."""
         if not self.enabled or self.redis_client is None:
             return False
         try:
-            # Find and delete all matching keys
+            if tenant:
+                esc_tenant = _escape_tag(tenant)
+                res = self.redis_client.execute_command(
+                    "FT.SEARCH",
+                    "lang_learn_idx",
+                    f"@tenant:{{{esc_tenant}}}",
+                    "NOCONTENT",
+                    "LIMIT",
+                    "0",
+                    "1000",
+                )
+                keys = []
+                if isinstance(res, dict):
+                    keys = [r.get(b"id") or r.get("id") for r in res.get(b"results", res.get("results", [])) if isinstance(r, dict)]
+                    keys = [k for k in keys if k]
+                elif isinstance(res, list) and len(res) > 1:
+                    keys = [k for k in res[1:] if isinstance(k, (bytes, str))]
+                if keys:
+                    self.redis_client.delete(*keys)
+                    logger.info("Cleared %d keys from semantic cache for tenant=%s.", len(keys), tenant)
+                else:
+                    logger.info("No cache keys found to clear for tenant=%s.", tenant)
+                return True
+
+            # Unscoped clear (backwards-compatible)
             keys = list(self.redis_client.scan_iter("dialog:*"))
             if keys:
                 self.redis_client.delete(*keys)

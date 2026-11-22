@@ -171,3 +171,23 @@ def test_cache_clear(mock_transformer, mock_redis_class) -> None:
     assert success is True
     mock_redis.scan_iter.assert_called_once_with("dialog:*")
     mock_redis.delete.assert_called_once_with(b"dialog:key1", b"dialog:key2")
+
+
+@patch("redis.Redis")
+@patch("sentence_transformers.SentenceTransformer")
+def test_cache_clear_by_tenant(mock_transformer, mock_redis_class) -> None:
+    mock_redis = MagicMock()
+    mock_redis_class.return_value = mock_redis
+    mock_redis.execute_command.side_effect = [
+        None,  # FT.INFO
+        [2, b"dialog:berlin1", b"dialog:berlin2"],  # FT.SEARCH NOCONTENT
+    ]
+
+    cache = SemanticCache()
+    success = cache.clear(tenant="school-berlin")
+
+    assert success is True
+    search_call = mock_redis.execute_command.call_args_list[1][0]
+    assert search_call[0] == "FT.SEARCH"
+    assert "@tenant:{school\\-berlin}" in search_call[2]
+    mock_redis.delete.assert_called_once_with(b"dialog:berlin1", b"dialog:berlin2")

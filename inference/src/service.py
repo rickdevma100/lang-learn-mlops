@@ -130,6 +130,8 @@ class LangLearnService:
         bypass_cache: bool = False,
         prompt_template: str = "",
         backend: str = "auto",
+        tenant_id: str = "lang-learn",
+        allow_shared_cache: bool = True,
     ) -> dict:
         """Generate an A1/A2 German dialogue for the given scenario.
 
@@ -143,7 +145,13 @@ class LangLearnService:
         try:
             # 1. Semantic Cache Lookup (skipped when bypass_cache is True)
             if not bypass_cache:
-                is_hit, cached_response, similarity = self.cache.lookup(scenario, language, level)
+                is_hit, cached_response, similarity = self.cache.lookup(
+                    scenario,
+                    language,
+                    level,
+                    tenant=tenant_id,
+                    allow_shared=allow_shared_cache,
+                )
                 if is_hit and cached_response:
                     latency = time.time() - t0
                     # Record cache hit metric
@@ -207,7 +215,15 @@ class LangLearnService:
             # 3. Store in Semantic Cache (skipped when bypass_cache is True
             #    to avoid polluting the cache with benchmark variations)
             if not bypass_cache:
-                self.cache.store(text, scenario, language, level, cefr_score)
+                self.cache.store(
+                    text,
+                    scenario,
+                    language,
+                    level,
+                    cefr_score,
+                    tenant=tenant_id,
+                    shareable=not bool(prompt_template),
+                )
 
             dialogue_turns = parse_dialogue(text)
 
@@ -251,6 +267,8 @@ class LangLearnService:
         bypass_cache: bool = False,
         prompt_template: str = "",
         backend: str = "auto",
+        tenant_id: str = "lang-learn",
+        allow_shared_cache: bool = True,
     ) -> Generator[str, None, None]:
         """SSE streaming variant of scenario_dialogue with dual-backend support.
 
@@ -271,7 +289,13 @@ class LangLearnService:
         try:
             # 1. Semantic Cache Lookup
             if not bypass_cache:
-                is_hit, cached_response, similarity = self.cache.lookup(scenario, language, level)
+                is_hit, cached_response, similarity = self.cache.lookup(
+                    scenario,
+                    language,
+                    level,
+                    tenant=tenant_id,
+                    allow_shared=allow_shared_cache,
+                )
                 if is_hit and cached_response:
                     latency = time.time() - t0
                     record_cache_lookup("scenario_dialogue", language, level, "hit", similarity)
@@ -357,7 +381,15 @@ class LangLearnService:
                     yield f"data: {event}\n\n"
 
                 if not bypass_cache:
-                    self.cache.store(text, scenario, language, level, cefr_score)
+                    self.cache.store(
+                        text,
+                        scenario,
+                        language,
+                        level,
+                        cefr_score,
+                        tenant=tenant_id,
+                        shareable=not bool(prompt_template),
+                    )
 
                 done_event = json.dumps({
                     "type": "done",
@@ -419,7 +451,15 @@ class LangLearnService:
             )
 
             if not bypass_cache:
-                self.cache.store(accumulated_text, scenario, language, level, cefr_score)
+                self.cache.store(
+                    accumulated_text,
+                    scenario,
+                    language,
+                    level,
+                    cefr_score,
+                    tenant=tenant_id,
+                    shareable=not bool(prompt_template),
+                )
 
             done_event = json.dumps({
                 "type": "done",
@@ -451,10 +491,10 @@ class LangLearnService:
             yield f"data: {error_event}\n\n"
 
     @bentoml.api
-    def clear_cache(self) -> dict:
-        """Clear all semantic cache entries from Redis."""
+    def clear_cache(self, tenant_id: str = "") -> dict:
+        """Clear semantic cache entries from Redis (all entries or scoped by tenant_id)."""
         try:
-            success = self.cache.clear()
+            success = self.cache.clear(tenant=tenant_id or None)
             return {"status": "success", "cleared": success}
         except Exception as e:
             logger.error("Error clearing cache: %s", e)
@@ -1024,6 +1064,18 @@ class LangLearnService:
                 "type": type(e).__name__,
                 "traceback": tb,
             }
+
+    @bentoml.api
+    def exam_evaluate_writing(
+        self,
+        paper: dict,
+        answers: dict,
+    ) -> dict:
+        """Stateless Goethe A2 Schreiben rubric evaluation called by per-school lang-learn-api."""
+        from .exam.evaluators import evaluate_writing
+
+        result = evaluate_writing(paper, answers)
+        return result.model_dump()
 
     @bentoml.api
     def exam_evaluate(

@@ -1,0 +1,10 @@
+# Lightweight runtime dependencies for per-school lang-learn-api (no torch/llama-cpp/whisper)
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+pydantic>=2
+prometheus_client>=0.20
+redis>=5.0.0
+edge-tts>=7.3.1
+httpx>=0.27.0
+pyyaml>=6.0
+python-multipart>=0.0.9
