@@ -40,6 +40,38 @@ def health_check() -> bool:
         return False
 
 
+def _format_prompt(prompt: str) -> tuple[str, str]:
+    """Wrap prompt in Gemma's turn format with anti-rambling prefixing."""
+    if "JSON array" in prompt or "[\n  {" in prompt:
+        return f"<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n[", "["
+    if (
+        "JSON object" in prompt
+        or "{\n" in prompt
+        or "Return ONLY a valid JSON" in prompt
+        or "Respond with ONLY a JSON object" in prompt
+    ):
+        return f"<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n{{", "{"
+    if prompt.strip().endswith("Person A:"):
+        base_prompt = prompt.rstrip()[:-len("Person A:")].rstrip()
+        return f"<start_of_turn>user\n{base_prompt}<end_of_turn>\n<start_of_turn>model\nPerson A:\n", "Person A:\n"
+    return f"<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n", ""
+
+
+def _build_payload(formatted_prompt: str, max_tokens: int, temperature: float, stream: bool) -> dict:
+    """Build /completion request payload with KV prompt caching enabled."""
+    return {
+        "prompt": formatted_prompt,
+        "n_predict": max_tokens,
+        "temperature": temperature,
+        "top_p": 0.9,
+        "top_k": 40,
+        "repeat_penalty": 1.1,
+        "cache_prompt": True,
+        "stream": stream,
+        "stop": ["<end_of_turn>", "</s>"],
+    }
+
+
 def generate_external(
     prompt: str,
     max_tokens: int = 1024,
@@ -49,31 +81,8 @@ def generate_external(
 
     Uses Gemma's turn template with prompt prefixing to ensure instant, valid output.
     """
-    # If the prompt requests a JSON array or object, prefix the model turn to prevent rambling/thinking
-    if "JSON array" in prompt or "[\n  {" in prompt:
-        formatted_prompt = f"<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n```json\n["
-        prefix = "["
-    elif "JSON object" in prompt or "{\n" in prompt or "Return ONLY a valid JSON" in prompt:
-        formatted_prompt = f"<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n```json\n"
-        prefix = "```json\n"
-    elif prompt.strip().endswith("Person A:"):
-        base_prompt = prompt.rstrip()[:-len("Person A:")].rstrip()
-        formatted_prompt = f"<start_of_turn>user\n{base_prompt}<end_of_turn>\n<start_of_turn>model\nPerson A:\n"
-        prefix = "Person A:\n"
-    else:
-        formatted_prompt = f"<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n"
-        prefix = ""
-
-    payload = {
-        "prompt": formatted_prompt,
-        "n_predict": max_tokens,
-        "temperature": temperature,
-        "top_p": 0.9,
-        "top_k": 40,
-        "repeat_penalty": 1.1,
-        "stream": False,
-        "stop": ["<end_of_turn>", "</s>"],
-    }
+    formatted_prompt, prefix = _format_prompt(prompt)
+    payload = _build_payload(formatted_prompt, max_tokens=max_tokens, temperature=temperature, stream=False)
 
     url = f"{_get_base_url()}/completion"
     req_data = json.dumps(payload).encode("utf-8")
@@ -99,24 +108,8 @@ def generate_external_stream(
     temperature: float = 0.2,
 ) -> Iterable[str]:
     """Stream tokens from the external llama-server via SSE."""
-    if prompt.strip().endswith("Person A:"):
-        base_prompt = prompt.rstrip()[:-len("Person A:")].rstrip()
-        formatted_prompt = f"<start_of_turn>user\n{base_prompt}<end_of_turn>\n<start_of_turn>model\nPerson A:\n"
-        initial_token = "Person A:\n"
-    else:
-        formatted_prompt = f"<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n"
-        initial_token = ""
-
-    payload = {
-        "prompt": formatted_prompt,
-        "n_predict": max_tokens,
-        "temperature": temperature,
-        "top_p": 0.9,
-        "top_k": 40,
-        "repeat_penalty": 1.1,
-        "stream": True,
-        "stop": ["<end_of_turn>", "</s>"],
-    }
+    formatted_prompt, initial_token = _format_prompt(prompt)
+    payload = _build_payload(formatted_prompt, max_tokens=max_tokens, temperature=temperature, stream=True)
 
     if initial_token:
         yield initial_token

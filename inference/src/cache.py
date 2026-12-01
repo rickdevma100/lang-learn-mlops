@@ -2,6 +2,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import uuid
@@ -63,40 +64,79 @@ class SemanticCache:
         except Exception as e:
             logger.exception("Failed to initialize semantic cache, running without cache: %s", e)
 
+    @staticmethod
+    def _decode(val: object) -> str:
+        return val.decode("utf-8", errors="ignore") if isinstance(val, bytes) else str(val)
+
+    @classmethod
+    def _extract_index_fields(cls, info: object) -> set[str] | None:
+        """Return indexed attribute names from an FT.INFO response, or None if unavailable."""
+        attrs = None
+        if isinstance(info, dict):
+            attrs = info.get("attributes") or info.get(b"attributes")
+        elif isinstance(info, list):
+            for i in range(0, len(info) - 1, 2):
+                if cls._decode(info[i]) == "attributes":
+                    attrs = info[i + 1]
+                    break
+        if not isinstance(attrs, list):
+            return None
+
+        fields: set[str] = set()
+        for entry in attrs:
+            if isinstance(entry, dict):
+                ident = entry.get("identifier") or entry.get(b"identifier") or entry.get("attribute") or entry.get(b"attribute")
+                if ident is not None:
+                    fields.add(cls._decode(ident))
+            elif isinstance(entry, list):
+                for i in range(0, len(entry) - 1, 2):
+                    if cls._decode(entry[i]) in {"identifier", "attribute"}:
+                        fields.add(cls._decode(entry[i + 1]))
+        return fields
+
     def _create_index_if_not_exists(self) -> None:
-        """Create the FT vector search index if it doesn't already exist."""
+        """Create (or migrate) the FT vector search index if missing or outdated."""
+        required_fields = {"tenant", "shareable", "language", "level", "scenario", "embedding", "response", "cefr_score", "hit_count"}
         try:
-            self.redis_client.execute_command("FT.INFO", "lang_learn_idx")
-            logger.info("Redis vector search index 'lang_learn_idx' already exists.")
+            info = self.redis_client.execute_command("FT.INFO", "lang_learn_idx")
+            indexed_fields = self._extract_index_fields(info)
+            if indexed_fields is None or required_fields.issubset(indexed_fields):
+                logger.info("Redis vector search index 'lang_learn_idx' already exists.")
+                return
+            missing = sorted(required_fields - indexed_fields)
+            logger.warning("Redis index 'lang_learn_idx' missing fields %s; recreating index...", missing)
+            self.redis_client.execute_command("FT.DROPINDEX", "lang_learn_idx")
         except Exception:
-            logger.info("Creating Redis vector search index 'lang_learn_idx'...")
-            # Schema details:
-            # - language, level: Tags for exact filtering
-            # - scenario: Text for metadata
-            # - embedding: FLAT vector index, COSINE distance, 384 dimensions
-            # - response: Text of the generated dialogue
-            # - cefr_score: Numeric metadata
-            # - hit_count: Numeric tracker
-            cmd = [
-                "FT.CREATE", "lang_learn_idx",
-                "ON", "HASH",
-                "PREFIX", "1", "dialog:",
-                "SCHEMA",
-                "tenant", "TAG",
-                "shareable", "TAG",
-                "language", "TAG",
-                "level", "TAG",
-                "scenario", "TEXT",
-                "embedding", "VECTOR", "FLAT", "6",
-                "TYPE", "FLOAT32",
-                "DIM", "384",
-                "DISTANCE_METRIC", "COSINE",
-                "response", "TEXT",
-                "cefr_score", "NUMERIC",
-                "hit_count", "NUMERIC"
-            ]
-            self.redis_client.execute_command(*cmd)
-            logger.info("Redis vector search index 'lang_learn_idx' created.")
+            pass
+
+        logger.info("Creating Redis vector search index 'lang_learn_idx'...")
+        # Schema details:
+        # - tenant, shareable, language, level: Tags for exact filtering
+        # - scenario: Text for metadata
+        # - embedding: FLAT vector index, COSINE distance, 384 dimensions
+        # - response: Text of the generated dialogue
+        # - cefr_score: Numeric metadata
+        # - hit_count: Numeric tracker
+        cmd = [
+            "FT.CREATE", "lang_learn_idx",
+            "ON", "HASH",
+            "PREFIX", "1", "dialog:",
+            "SCHEMA",
+            "tenant", "TAG",
+            "shareable", "TAG",
+            "language", "TAG",
+            "level", "TAG",
+            "scenario", "TEXT",
+            "embedding", "VECTOR", "FLAT", "6",
+            "TYPE", "FLOAT32",
+            "DIM", "384",
+            "DISTANCE_METRIC", "COSINE",
+            "response", "TEXT",
+            "cefr_score", "NUMERIC",
+            "hit_count", "NUMERIC"
+        ]
+        self.redis_client.execute_command(*cmd)
+        logger.info("Redis vector search index 'lang_learn_idx' created.")
 
     def lookup(
         self,
@@ -326,4 +366,54 @@ class SemanticCache:
             logger.debug("Audio cached: key=%s size=%d bytes", audio_key, len(audio))
         except Exception as e:
             logger.warning("Audio cache set failed: %s", e)
+
+    # ------------------------------------------------------------------
+    # Word explanation cache (exact normalized key)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _word_key(word: str, language: str, level: str, prompt_template: str = "") -> str:
+        norm = word.strip().lower()
+        prompt_sig = hashlib.md5(prompt_template.encode("utf-8")).hexdigest()[:8] if prompt_template else "default"
+        key_input = f"{norm}|{language}|{level}|{prompt_sig}".encode("utf-8")
+        return f"word:{hashlib.md5(key_input).hexdigest()}"
+
+    def get_word(
+        self,
+        word: str,
+        language: str = "German",
+        level: str = "A2",
+        prompt_template: str = "",
+    ) -> str | None:
+        """Retrieve cached word explanation JSON from Redis. Returns None on miss."""
+        if not self.enabled or self.redis_client is None:
+            return None
+        word_key = self._word_key(word, language, level, prompt_template)
+        try:
+            cached = self.redis_client.get(word_key)
+            if isinstance(cached, bytes):
+                return cached.decode("utf-8")
+            return cached
+        except Exception as e:
+            logger.warning("Word cache get failed: %s", e)
+            return None
+
+    def set_word(
+        self,
+        word: str,
+        explanation_json: str,
+        language: str = "German",
+        level: str = "A2",
+        prompt_template: str = "",
+        ttl: int = 2_592_000,  # 30 days
+    ) -> None:
+        """Store word explanation JSON in Redis with a TTL (default 30 days)."""
+        if not self.enabled or self.redis_client is None:
+            return
+        word_key = self._word_key(word, language, level, prompt_template)
+        try:
+            self.redis_client.setex(word_key, ttl, explanation_json.encode("utf-8"))
+            logger.debug("Word cached: key=%s word=%s", word_key, word)
+        except Exception as e:
+            logger.warning("Word cache set failed: %s", e)
 

@@ -89,6 +89,22 @@ def test_parse_dialogue() -> None:
     assert dialogue_3[2] == {"speaker": "Person A", "german": "Schön zu hören.", "english": "Nice to hear."}
 
 
+def test_external_llama_format_prompt_prefixes() -> None:
+    from inference.src.backends.external_llama_backend import _build_payload, _format_prompt
+
+    json_prompt, prefix = _format_prompt("Respond with ONLY a JSON object. Now explain Hund:")
+    assert json_prompt.endswith("<start_of_turn>model\n{")
+    assert prefix == "{"
+
+    dlg_prompt, dlg_prefix = _format_prompt("Scenario: cafe\nPerson A:")
+    assert dlg_prompt.endswith("<start_of_turn>model\nPerson A:\n")
+    assert dlg_prefix == "Person A:\n"
+
+    payload = _build_payload(json_prompt, max_tokens=600, temperature=0.0, stream=True)
+    assert payload["cache_prompt"] is True
+    assert payload["stream"] is True
+
+
 @pytest.mark.slow
 def test_rewrite_prompt_end_to_end() -> None:
     """Loads the real model and runs prompt rewriting. Requires gemma-mlx."""

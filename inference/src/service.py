@@ -524,6 +524,85 @@ class LangLearnService:
         ).inc()
         return {"status": "recorded", "rating": rating}
 
+    @staticmethod
+    def _parse_and_normalize_word(text: str, word: str) -> tuple[dict, bool]:
+        """Parse and normalize raw LLM JSON output for explain_word endpoints."""
+        cleaned_text = text.strip()
+        cleaned_text = re.sub(r"^```(?:json|JSON)?\s*\n?", "", cleaned_text)
+        cleaned_text = re.sub(r"\n?\s*```\s*$", "", cleaned_text)
+        cleaned_text = cleaned_text.strip()
+
+        parsed_data = None
+        try:
+            parsed_data = json.loads(cleaned_text)
+        except json.JSONDecodeError:
+            pass
+
+        if parsed_data is None:
+            json_match = re.search(
+                r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", cleaned_text, re.DOTALL
+            )
+            if json_match:
+                try:
+                    parsed_data = json.loads(json_match.group())
+                except json.JSONDecodeError:
+                    pass
+
+        is_valid_json = isinstance(parsed_data, dict)
+        if not is_valid_json:
+            logger.warning(
+                "explain_word: Could not parse LLM JSON. Raw response: %s",
+                text[:200],
+            )
+            parsed_data = {
+                "word": word,
+                "part_of_speech": "unknown",
+                "meaning": text.strip(),
+                "example_sentence_german": "",
+                "example_sentence_english": "",
+                "synonyms": [],
+            }
+
+        mappings = {
+            "example_sentence_sentence_english": "example_sentence_english",
+            "example_sentence_english_translation": "example_sentence_english",
+            "example_english": "example_sentence_english",
+        }
+        for alt_key, std_key in mappings.items():
+            if alt_key in parsed_data and std_key not in parsed_data:
+                parsed_data[std_key] = parsed_data.pop(alt_key)
+
+        parsed_data.setdefault("word", word)
+        parsed_data.setdefault("part_of_speech", "unknown")
+        parsed_data.setdefault("meaning", "")
+        parsed_data.setdefault("example_sentence_german", "")
+        parsed_data.setdefault("example_sentence_english", "")
+        parsed_data.setdefault("synonyms", [])
+
+        if "examples" in parsed_data and isinstance(parsed_data["examples"], list):
+            normalized_examples = []
+            for ex in parsed_data["examples"]:
+                if isinstance(ex, dict):
+                    g = ex.get("german") or ex.get("example_sentence_german") or ex.get("example_german") or ""
+                    e = ex.get("english") or ex.get("example_sentence_english") or ex.get("example_english") or ""
+                    if g or e:
+                        normalized_examples.append({"german": g, "english": e})
+                elif isinstance(ex, str) and ex.strip():
+                    normalized_examples.append({"german": ex.strip(), "english": ""})
+            parsed_data["examples"] = normalized_examples
+            if normalized_examples:
+                parsed_data.setdefault("example_sentence_german", normalized_examples[0]["german"])
+                parsed_data.setdefault("example_sentence_english", normalized_examples[0]["english"])
+        elif parsed_data.get("example_sentence_german"):
+            parsed_data["examples"] = [{
+                "german": parsed_data["example_sentence_german"],
+                "english": parsed_data.get("example_sentence_english", ""),
+            }]
+        else:
+            parsed_data["examples"] = []
+
+        return parsed_data, is_valid_json
+
     @bentoml.api
     def explain_word_stream(
         self,
@@ -531,15 +610,39 @@ class LangLearnService:
         max_tokens: int = 600,
         temperature: float = 0.0,
         backend: str = "auto",
+        bypass_cache: bool = False,
+        prompt_template: str = "",
+        tenant_id: str = "lang-learn",
     ) -> Generator[str, None, None]:
-        """SSE streaming variant of explain_word with support for external Mac LLM and in-cluster LLM."""
+        """SSE streaming variant of explain_word with Redis caching and dual-backend support."""
         t0 = time.time()
         use_external = (
             backend.lower() == "external"
             or (backend.lower() == "auto" and EXPLAIN_WORD_BACKEND.lower() == "external")
         )
         try:
-            template = load_prompt("explain_word.txt")
+            if not bypass_cache:
+                cached_json = self.cache.get_word(
+                    word, language="German", level="A2", prompt_template=prompt_template
+                )
+                if cached_json:
+                    latency = time.time() - t0
+                    record_cache_lookup("explain_word", "German", "A2", "hit", 1.0)
+                    record_inference(
+                        endpoint="explain_word",
+                        language="German",
+                        level="A2",
+                        status="success",
+                        latency_s=latency,
+                        response_text=cached_json,
+                        token_count=0,
+                    )
+                    yield f"data: {json.dumps({'type': 'token', 'text': cached_json})}\n\n"
+                    yield f"data: {json.dumps({'type': 'done', 'latency_s': round(latency, 3), 'cached': True})}\n\n"
+                    return
+                record_cache_lookup("explain_word", "German", "A2", "miss", 0.0)
+
+            template = prompt_template or load_prompt("explain_word.txt")
             prompt = template.format(word=word)
 
             token_stream = None
@@ -554,17 +657,40 @@ class LangLearnService:
                     raise RuntimeError("In-cluster streaming backend is not supported or not loaded")
                 token_stream = generate_stream(prompt, max_tokens=max_tokens, temperature=temperature)
 
+            accumulated_chunks: list[str] = []
             for token in token_stream:
+                accumulated_chunks.append(token)
                 event = json.dumps({
                     "type": "token",
                     "text": token
                 })
                 yield f"data: {event}\n\n"
 
+            full_text = "".join(accumulated_chunks)
             latency = time.time() - t0
+            record_inference(
+                endpoint="explain_word",
+                language="German",
+                level="A2",
+                status="success",
+                latency_s=latency,
+                response_text=full_text,
+                token_count=len(full_text.split()),
+            )
+            parsed_data, is_valid_json = self._parse_and_normalize_word(full_text, word)
+            if is_valid_json and not bypass_cache:
+                self.cache.set_word(
+                    word,
+                    json.dumps(parsed_data),
+                    language="German",
+                    level="A2",
+                    prompt_template=prompt_template,
+                )
+
             event = json.dumps({
                 "type": "done",
-                "latency_s": latency
+                "latency_s": round(latency, 2),
+                "cached": False,
             })
             yield f"data: {event}\n\n"
 
@@ -583,10 +709,13 @@ class LangLearnService:
         max_tokens: int = 600,
         temperature: float = 0.0,
         backend: str = "auto",
+        bypass_cache: bool = False,
+        prompt_template: str = "",
+        tenant_id: str = "lang-learn",
     ) -> dict:
         """Explain a German word, providing part of speech, meaning, examples, and synonyms.
 
-        Supports both external Mac Metal llama-server and in-cluster model.
+        Supports Redis exact caching, external Mac Metal llama-server, and in-cluster model.
         """
         t0 = time.time()
         use_external = (
@@ -594,21 +723,44 @@ class LangLearnService:
             or (backend.lower() == "auto" and EXPLAIN_WORD_BACKEND.lower() == "external")
         )
         try:
-            template = load_prompt("explain_word.txt")
+            if not bypass_cache:
+                cached_json = self.cache.get_word(
+                    word, language="German", level="A2", prompt_template=prompt_template
+                )
+                if cached_json:
+                    try:
+                        parsed_cached = json.loads(cached_json)
+                        latency = time.time() - t0
+                        record_cache_lookup("explain_word", "German", "A2", "hit", 1.0)
+                        record_inference(
+                            endpoint="explain_word",
+                            language="German",
+                            level="A2",
+                            status="success",
+                            latency_s=latency,
+                            response_text=cached_json,
+                            token_count=0,
+                        )
+                        parsed_cached["latency_s"] = round(latency, 3)
+                        parsed_cached["cached"] = True
+                        parsed_cached.setdefault("response", cached_json)
+                        return parsed_cached
+                    except json.JSONDecodeError:
+                        pass
+                record_cache_lookup("explain_word", "German", "A2", "miss", 0.0)
+
+            template = prompt_template or load_prompt("explain_word.txt")
             prompt = template.format(word=word)
 
             text = None
-            used_backend = "cluster"
             if use_external:
                 try:
                     text = generate_external(prompt, max_tokens=max_tokens, temperature=temperature)
-                    used_backend = "external"
                 except Exception as e_ext:
                     logger.warning("External LLM failed for explain_word, falling back to cluster: %s", e_ext)
 
             if text is None:
                 text = generate(prompt, max_tokens=max_tokens, temperature=temperature)
-                used_backend = "cluster"
 
             latency = time.time() - t0
             token_count = len(text.split())
@@ -623,93 +775,18 @@ class LangLearnService:
                 token_count=token_count,
             )
 
-            cleaned_text = text.strip()
-            # Strip markdown code fences (```json ... ```, ``` ... ```, etc.)
-            cleaned_text = re.sub(
-                r"^```(?:json|JSON)?\s*\n?", "", cleaned_text
-            )
-            cleaned_text = re.sub(r"\n?\s*```\s*$", "", cleaned_text)
-            cleaned_text = cleaned_text.strip()
-
-            import json
-            parsed_data = None
-
-            # Attempt 1: Direct JSON parse
-            try:
-                parsed_data = json.loads(cleaned_text)
-            except json.JSONDecodeError:
-                pass
-
-            # Attempt 2: Extract first JSON object via regex
-            if parsed_data is None:
-                json_match = re.search(
-                    r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", cleaned_text, re.DOTALL
+            parsed_data, is_valid_json = self._parse_and_normalize_word(text, word)
+            if is_valid_json and not bypass_cache:
+                self.cache.set_word(
+                    word,
+                    json.dumps(parsed_data),
+                    language="German",
+                    level="A2",
+                    prompt_template=prompt_template,
                 )
-                if json_match:
-                    try:
-                        parsed_data = json.loads(json_match.group())
-                    except json.JSONDecodeError:
-                        pass
-
-            # Attempt 3: Fallback with raw text
-            if parsed_data is None:
-                logger.warning(
-                    "explain_word: Could not parse LLM JSON. Raw response: %s",
-                    text[:200],
-                )
-                parsed_data = {
-                    "word": word,
-                    "part_of_speech": "unknown",
-                    "meaning": text.strip(),
-                    "example_sentence_german": "",
-                    "example_sentence_english": "",
-                    "synonyms": []
-                }
-
-            # Normalize keys and ensure defaults
-            if parsed_data is not None:
-                # Map potential misspelled/alternative keys to standard keys
-                mappings = {
-                    "example_sentence_sentence_english": "example_sentence_english",
-                    "example_sentence_english_translation": "example_sentence_english",
-                    "example_english": "example_sentence_english"
-                }
-                for alt_key, std_key in mappings.items():
-                    if alt_key in parsed_data and std_key not in parsed_data:
-                        parsed_data[std_key] = parsed_data.pop(alt_key)
-                
-                # Set default fields if missing
-                parsed_data.setdefault("word", word)
-                parsed_data.setdefault("part_of_speech", "unknown")
-                parsed_data.setdefault("meaning", "")
-                parsed_data.setdefault("example_sentence_german", "")
-                parsed_data.setdefault("example_sentence_english", "")
-                parsed_data.setdefault("synonyms", [])
-
-                # Normalize 5 distinct examples
-                if "examples" in parsed_data and isinstance(parsed_data["examples"], list):
-                    normalized_examples = []
-                    for ex in parsed_data["examples"]:
-                        if isinstance(ex, dict):
-                            g = ex.get("german") or ex.get("example_sentence_german") or ex.get("example_german") or ""
-                            e = ex.get("english") or ex.get("example_sentence_english") or ex.get("example_english") or ""
-                            if g or e:
-                                normalized_examples.append({"german": g, "english": e})
-                        elif isinstance(ex, str) and ex.strip():
-                            normalized_examples.append({"german": ex.strip(), "english": ""})
-                    parsed_data["examples"] = normalized_examples
-                    if normalized_examples:
-                        parsed_data.setdefault("example_sentence_german", normalized_examples[0]["german"])
-                        parsed_data.setdefault("example_sentence_english", normalized_examples[0]["english"])
-                elif parsed_data.get("example_sentence_german"):
-                    parsed_data["examples"] = [{
-                        "german": parsed_data["example_sentence_german"],
-                        "english": parsed_data.get("example_sentence_english", "")
-                    }]
-                else:
-                    parsed_data["examples"] = []
 
             parsed_data["latency_s"] = round(latency, 2)
+            parsed_data["cached"] = False
             parsed_data["response"] = text
             return parsed_data
 
