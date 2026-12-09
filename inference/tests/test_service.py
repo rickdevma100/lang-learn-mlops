@@ -105,6 +105,34 @@ def test_external_llama_format_prompt_prefixes() -> None:
     assert payload["stream"] is True
 
 
+def test_record_inference_skips_cefr_for_non_dialogue_endpoints() -> None:
+    from inference.src.metrics import CEFR_MATCH_SCORE, record_inference
+
+    score = record_inference(
+        endpoint="explain_word",
+        language="German",
+        level="A2",
+        status="success",
+        latency_s=1.0,
+        response_text='{"word":"Hund","meaning":"dog"}',
+        token_count=10,
+    )
+    assert score == 0.0
+    assert ("explain_word", "German", "A2") not in CEFR_MATCH_SCORE._metrics
+
+    dlg_score = record_inference(
+        endpoint="scenario_dialogue",
+        language="German",
+        level="A2",
+        status="success",
+        latency_s=1.0,
+        response_text="Person A:\nHallo, ich bin gut.\nPerson B:\nDanke, ich auch.",
+        token_count=12,
+    )
+    assert dlg_score > 0.0
+    assert ("scenario_dialogue", "German", "A2") in CEFR_MATCH_SCORE._metrics
+
+
 @pytest.mark.slow
 def test_rewrite_prompt_end_to_end() -> None:
     """Loads the real model and runs prompt rewriting. Requires gemma-mlx."""

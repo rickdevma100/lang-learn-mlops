@@ -308,6 +308,9 @@ def compute_cefr_score(text: str, target_level: str = "A2") -> float:
     return round(min(max(score, 0.0), 1.0), 3)
 
 
+_DIALOGUE_CEFR_ENDPOINTS = frozenset({"scenario_dialogue"})
+
+
 def record_inference(
     endpoint: str,
     language: str,
@@ -319,7 +322,7 @@ def record_inference(
 ) -> float:
     """Record all metrics for a completed inference request.
 
-    Returns the CEFR match score.
+    Returns the CEFR match score (0.0 for non-dialogue endpoints).
     """
     REQUEST_COUNT.labels(
         endpoint=endpoint, language=language, level=level, status=status
@@ -333,6 +336,9 @@ def record_inference(
         TOKENS_GENERATED.labels(
             endpoint=endpoint, language=language, level=level
         ).inc(token_count)
+
+    if endpoint not in _DIALOGUE_CEFR_ENDPOINTS or status != "success":
+        return 0.0
 
     cefr_score = compute_cefr_score(response_text, level)
 
